@@ -1,305 +1,498 @@
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
-using namespace std;
 
-void next();// main scanning function
-int error_process();// dealing with error
-void print_overview();//print statistic of code
-string read_file_to_string();// storage .c file to a string variable
-string code = read_file_to_string();
-string::iterator iter = code.begin();//pointer for the code string
-vector<string>::iterator keyword_finder;//pointer
-char token;//charater now
-int token_val, line, delimiter_amount = 0, op_amount = 0, keyword_amount = 0, string_amount = 0, number_amount = 0, comment_amount = 0;
-vector<string> keywords = {"auto", "break", "case", "char", "const", "continue",
-                           "default", "do", "double", "else", "enum", "extern",
-                           "float", "for", "goto", "if", "int", "long",
-                           "register", "return", "short", "signed", "sizeof", "static",
-                           "struct", "switch", "typedef", "union", "unsigned", "void",
-                           "volatile", "while"};//keywords list
-vector<string> one_op_and_delimiter = {
-    "+", "-", "*", "/",
-    "<", ">", "=",
-    "\?", ":", "!", "&",
-    "|", "%", "~", "^",
-    ";", "(", ")", ",", "\"", "\'", "[", "]",
-    "{", "}", "\\", "."};//operator and delimiter list
-vector<string> two_op_and_delimiter = {
-    "<=", ">=", "==", "+=", "!="
-                            "&&",
-    "||", "<<", ">>",
-    "&=", "^=", "|="};//operator list
-vector<string> three_op_and_delimiter = {
-    "<<=", ">>="};//operator list
-vector<string> identifier;//identifier list
-ofstream fout;// output file handle
-int main()
-{
+// ======================== Token 定义 ========================
 
-    fout.open("mark.txt", ios::out | ios::trunc);
-    while ((token = *iter))
-    {
-        if (token == '#') //jump marco
-        {
-            while (*iter != '\n')
-                iter++;
-            token = *iter;
+enum class TokenType {
+    Keyword,
+    Identifier,
+    Integer,
+    Float,
+    String,
+    Character,
+    Operator,
+    Delimiter,
+    Comment,
+    Preprocessor,
+    Error,
+    EndOfFile
+};
+
+struct Token {
+    TokenType type;
+    std::string value;
+    int line;
+};
+
+static const char* tokenTypeName(TokenType t) {
+    switch (t) {
+        case TokenType::Keyword:      return "Keyword";
+        case TokenType::Identifier:   return "Identifier";
+        case TokenType::Integer:      return "Integer";
+        case TokenType::Float:        return "Float";
+        case TokenType::String:       return "String";
+        case TokenType::Character:    return "Character";
+        case TokenType::Operator:     return "Operator";
+        case TokenType::Delimiter:    return "Delimiter";
+        case TokenType::Comment:      return "Comment";
+        case TokenType::Preprocessor: return "Preprocessor";
+        case TokenType::Error:        return "Error";
+        case TokenType::EndOfFile:    return "EOF";
+        default:                      return "Unknown";
+    }
+}
+
+// ======================== Lexer 类 ========================
+
+class Lexer {
+public:
+    explicit Lexer(const std::string& source)
+        : src_(source), pos_(0), line_(1) {}
+
+    std::vector<Token> tokenize() {
+        std::vector<Token> tokens;
+        while (pos_ < src_.size()) {
+            skipWhitespace();
+            if (pos_ >= src_.size()) break;
+
+            char c = peek();
+
+            // 预处理指令
+            if (c == '#') {
+                tokens.push_back(readPreprocessor());
+            }
+            // 注释
+            else if (c == '/' && pos_ + 1 < src_.size() &&
+                     (src_[pos_ + 1] == '/' || src_[pos_ + 1] == '*')) {
+                tokens.push_back(readComment());
+            }
+            // 字符串
+            else if (c == '"') {
+                tokens.push_back(readString());
+            }
+            // 字符字面量
+            else if (c == '\'') {
+                tokens.push_back(readCharLiteral());
+            }
+            // 数字
+            else if (isdigit((unsigned char)c) || (c == '.' && pos_ + 1 < src_.size() && isdigit((unsigned char)src_[pos_ + 1]))) {
+                tokens.push_back(readNumber());
+            }
+            // 标识符 / 关键字
+            else if (isalpha((unsigned char)c) || c == '_') {
+                tokens.push_back(readIdentifierOrKeyword());
+            }
+            // 运算符 / 分隔符
+            else {
+                tokens.push_back(readOperatorOrDelimiter());
+            }
         }
-        else if (token == '/' && *(iter + 1) == '/')
-        {
-            while (*iter != '\n')
-                iter++;
-            token = *iter;
+        tokens.push_back({TokenType::EndOfFile, "", line_});
+        return tokens;
+    }
+
+private:
+    std::string src_;
+    size_t pos_;
+    int line_;
+
+    // C 语言关键字集合
+    static const std::unordered_set<std::string>& keywords() {
+        static const std::unordered_set<std::string> kw = {
+            "auto", "break", "case", "char", "const", "continue",
+            "default", "do", "double", "else", "enum", "extern",
+            "float", "for", "goto", "if", "inline", "int", "long",
+            "register", "restrict", "return", "short", "signed",
+            "sizeof", "static", "struct", "switch", "typedef",
+            "union", "unsigned", "void", "volatile", "while",
+            "_Bool", "_Complex", "_Imaginary"
+        };
+        return kw;
+    }
+
+    char peek() const { return src_[pos_]; }
+
+    char advance() {
+        char c = src_[pos_++];
+        if (c == '\n') line_++;
+        return c;
+    }
+
+    bool match(char expected) {
+        if (pos_ < src_.size() && src_[pos_] == expected) {
+            advance();
+            return true;
         }
-        else if (token == '/' && *(iter + 1) == '*')
-        {
-            int now_line = count(code.begin(), iter, '\n') + 1;
-            for (;; iter++)
-            {
-                if (*iter == '*' && *(iter + 1) == '/')
-                {
-                    iter += 2;
-                    token = *iter;
+        return false;
+    }
+
+    void skipWhitespace() {
+        while (pos_ < src_.size()) {
+            char c = src_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // ---- 预处理指令 ----
+    Token readPreprocessor() {
+        int startLine = line_;
+        std::string val;
+        while (pos_ < src_.size() && src_[pos_] != '\n') {
+            // 处理续行符
+            if (src_[pos_] == '\\' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '\n') {
+                val += advance(); // '\'
+                val += advance(); // '\n'
+                continue;
+            }
+            val += advance();
+        }
+        return {TokenType::Preprocessor, val, startLine};
+    }
+
+    // ---- 注释 ----
+    Token readComment() {
+        int startLine = line_;
+        std::string val;
+        val += advance(); // 第一个 '/'
+        if (peek() == '/') {
+            // 单行注释
+            val += advance();
+            while (pos_ < src_.size() && src_[pos_] != '\n') {
+                val += advance();
+            }
+        } else {
+            // 多行注释 /* ... */
+            val += advance(); // '*'
+            bool closed = false;
+            while (pos_ < src_.size()) {
+                if (src_[pos_] == '*' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '/') {
+                    val += advance(); // '*'
+                    val += advance(); // '/'
+                    closed = true;
                     break;
                 }
-                else if ((iter + 1) == code.end())
-                {
-                    fout << "< Error: Incomplete comment, Line=" << now_line << " >" << endl;
-                    return -1;
-                }
+                val += advance();
+            }
+            if (!closed) {
+                return {TokenType::Error, "Unterminated comment starting", startLine};
             }
         }
-        next();
-        iter++;
+        return {TokenType::Comment, val, startLine};
     }
-    print_overview();
-    fout.close();
-    return 0;
-}
-string read_file_to_string()
-{
-    ifstream fs("program.c", ios::binary);
-    stringstream ss;
-    ss << fs.rdbuf();
-    fs.close();
-    string str = ss.str(); //read into string
-    return str;
-}
-void next()
-{
-    if (token == ' ')
-        return;
-    else if (token >= '0' && token <= '9') // parse number, four kinds: dec(123) hex(0x123) oct(017) bin(01)
-    {
-        double token_val_double = 0;
-        token_val = token - '0';
-        iter++;
-        if (token_val > 0)
-        {
-            // dec, starts with [1-9]
-            while (*iter >= '0' && *iter <= '9')
-            {
-                token_val = token_val * 10 + *iter++ - '0';
-            }
-            if (*iter == '.')
-            {
-                iter++;
-                while (*iter >= '0' && *iter <= '9')
-                {
-                    token_val_double = token_val_double * 10 + *iter++ - '0';
-                }
-                while (token_val_double > 1)
-                {
-                    token_val_double /= 10;
-                }
-                token_val_double += token_val;
-            }
-        }
-        else
-        {
-            // starts with number 0
-            if (*iter == 'x' || *iter == 'X')
-            {
-                //hex
-                token = *++iter;
-                while ((token >= '0' && token <= '9') || (token >= 'a' && token <= 'f') || (token >= 'A' && token <= 'F'))
-                {
-                    token_val = token_val * 16 + (token & 15) + (token >= 'A' ? 9 : 0);
-                    token = *++iter;
-                }
-            }
-            else if (*iter == 'b' || *iter == 'B')
-            {
-                //binary
-                token = *++iter;
-                while ((token == '0' || token == '1'))
-                {
-                    token_val = token_val * 2 + token - '0';
-                    token = *++iter;
-                }
-            }
-            else
-            {
-                // oct
-                while (*iter >= '0' && *iter <= '7')
-                {
-                    token_val = token_val * 8 + *iter++ - '0';
-                    token = *iter;
-                }
-                if (*iter == '.')
-                {
-                    iter++;
-                    while (*iter >= '0' && *iter <= '9')
-                    {
-                        token_val_double = token_val_double * 10 + *iter++ - '0';
-                    }
-                    while (token_val_double > 1)
-                    {
-                        token_val_double /= 10;
-                    }
-                    token_val_double += token_val;
-                }
-            }
-        }
-        if (*iter == 'e' || *iter == 'E')
-        {
-            iter++;
-            int exp = 0;
-            while (*iter >= '0' && *iter <= '9')
-            {
-                exp = exp * 10 + *iter++ - '0';
-            }
-            while (exp--)
-            {
-                token_val_double *= 10;
-                token_val *= 10;
-            }
-        }
-        token = *iter;
-        iter--; //set back iterator
-        if (!error_process())
-            return;
-        line = count(code.begin(), iter, '\n') + 1;
-        if (token_val_double > 0)
-            fout << "< Number, Line=" << line << ", Value=" << token_val_double << " >" << endl;
-        else
-            fout << "< Number, Line=" << line << ", Value=" << token_val << " >" << endl;
-        number_amount++;
-        return;
-    }
-    else if (token == '"') //string
-    {
-        line = count(code.begin(), iter, '\n') + 1;
-        string now;
-        while (*++iter != '"')
-        {
-            if (*iter == '\n' || *iter == '\\' || *iter == '\r') //f**k \r!!!! waste a lot of time here
-                continue;
-            now.push_back(*iter);
-        }
-        fout << "< String, Line=" << line << ", Value=\"" << now << "\" >" << endl;
-        string_amount++;
-        return;
-    }
-    string token_s(1, token);
 
-    auto temp_iter = find(one_op_and_delimiter.begin(), one_op_and_delimiter.end(), token_s);
-    if (temp_iter != one_op_and_delimiter.end())
-    {
-        int index = distance(one_op_and_delimiter.begin(), temp_iter);
-        token_s += *(iter + 1);
-        if (find(two_op_and_delimiter.begin(), two_op_and_delimiter.end(), token_s) != two_op_and_delimiter.end())
-        {
-            token_s += *(iter + 2);
-            if (find(three_op_and_delimiter.begin(), three_op_and_delimiter.end(), token_s) != three_op_and_delimiter.end()) //three-digit
-            {
-                line = count(code.begin(), iter, '\n') + 1;
-                fout << "< Op, Line=" << line << ", Value=\"" << token_s << "\" >" << endl; //three-digit are all Op.
-                op_amount++;
-                iter += 2;
-                return;
-            }
-            else //two-digit
-            {
-                token_s.pop_back();
-                line = count(code.begin(), iter, '\n') + 1;
-                fout << "< Op, Line=" << line << ", Value=\"" << token_s << "\" >" << endl; //two-digit are all Op.
-                op_amount++;
-                iter++;
-                return;
+    // ---- 字符串字面量 ----
+    Token readString() {
+        int startLine = line_;
+        std::string val;
+        advance(); // 跳过开头的 '"'
+        while (pos_ < src_.size() && src_[pos_] != '"') {
+            if (src_[pos_] == '\\' && pos_ + 1 < src_.size()) {
+                val += advance(); // '\'
+                val += advance(); // 转义字符
+            } else if (src_[pos_] == '\n') {
+                return {TokenType::Error, "Unterminated string literal", startLine};
+            } else {
+                val += advance();
             }
         }
-        else //one-digit
-        {
-            line = count(code.begin(), iter, '\n') + 1;
-            if (index <= 14)
-            {
-                fout << "< Op, Line=" << line << ", Value=\"" << token << "\" >" << endl;
-                op_amount++;
-            }
-            else
-            {
-                fout << "< Delimiter, Line=" << line << ", Value=\"" << token << "\" >" << endl;
-                delimiter_amount++;
-            }
+        if (pos_ >= src_.size()) {
+            return {TokenType::Error, "Unterminated string literal", startLine};
         }
-        return;
+        advance(); // 跳过结尾的 '"'
+        return {TokenType::String, val, startLine};
     }
-    else if ((token >= 'a' && token <= 'z') || (token >= 'A' && token <= 'Z') || token == '_')
-    {
-        token = *++iter;
-        while ((token >= '0' && token <= '9') || (token >= 'a' && token <= 'z') || (token >= 'A' && token <= 'Z') || token == '_')
-        {
-            token_s.push_back(token);
-            token = *++iter;
+
+    // ---- 字符字面量 ----
+    Token readCharLiteral() {
+        int startLine = line_;
+        std::string val;
+        advance(); // 跳过 '\''
+        while (pos_ < src_.size() && src_[pos_] != '\'') {
+            if (src_[pos_] == '\\' && pos_ + 1 < src_.size()) {
+                val += advance();
+                val += advance();
+            } else {
+                val += advance();
+            }
         }
-        iter--; //set back iterator
-        keyword_finder = find(keywords.begin(), keywords.end(), token_s);
-        if (keyword_finder != keywords.end())
-        {
-            line = count(code.begin(), iter, '\n') + 1;
-            fout << "< Keyword, Line=" << line << ", Value=\"" << token_s << "\" >" << endl;
-            keyword_amount++;
-            return;
+        if (pos_ >= src_.size()) {
+            return {TokenType::Error, "Unterminated character literal", startLine};
         }
-        else
-        {
-            keyword_finder = find(identifier.begin(), identifier.end(), token_s);
-            if (keyword_finder == identifier.end())
-                identifier.push_back(token_s);
-            line = count(code.begin(), iter, '\n') + 1;
-            fout << "< Identifier, Line=" << line << ", Value=\"" << token_s << "\" >" << endl;
+        advance(); // 跳过结尾的 '\''
+        return {TokenType::Character, val, startLine};
+    }
+
+    // ---- 数字字面量 ----
+    Token readNumber() {
+        int startLine = line_;
+        std::string val;
+        bool isFloat = false;
+
+        // 0x / 0b / 0 开头
+        if (peek() == '0' && pos_ + 1 < src_.size()) {
+            char next = src_[pos_ + 1];
+            if (next == 'x' || next == 'X') {
+                val += advance(); val += advance(); // "0x"
+                while (pos_ < src_.size() && isxdigit((unsigned char)src_[pos_])) {
+                    val += advance();
+                }
+                readNumberSuffix(val);
+                return {TokenType::Integer, val, startLine};
+            }
+            if (next == 'b' || next == 'B') {
+                val += advance(); val += advance(); // "0b"
+                while (pos_ < src_.size() && (src_[pos_] == '0' || src_[pos_] == '1')) {
+                    val += advance();
+                }
+                readNumberSuffix(val);
+                return {TokenType::Integer, val, startLine};
+            }
         }
+
+        // 整数 / 浮点数
+        while (pos_ < src_.size() && isdigit((unsigned char)src_[pos_])) {
+            val += advance();
+        }
+
+        // 小数部分
+        if (pos_ < src_.size() && src_[pos_] == '.') {
+            isFloat = true;
+            val += advance();
+            while (pos_ < src_.size() && isdigit((unsigned char)src_[pos_])) {
+                val += advance();
+            }
+        }
+
+        // 指数部分
+        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            isFloat = true;
+            val += advance();
+            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) {
+                val += advance();
+            }
+            while (pos_ < src_.size() && isdigit((unsigned char)src_[pos_])) {
+                val += advance();
+            }
+        }
+
+        readNumberSuffix(val);
+        return {isFloat ? TokenType::Float : TokenType::Integer, val, startLine};
+    }
+
+    void readNumberSuffix(std::string& val) {
+        // u/U, l/L, ll/LL, f/F
+        while (pos_ < src_.size()) {
+            char c = src_[pos_];
+            if (c == 'u' || c == 'U' || c == 'l' || c == 'L' || c == 'f' || c == 'F') {
+                val += advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // ---- 标识符 / 关键字 ----
+    Token readIdentifierOrKeyword() {
+        int startLine = line_;
+        std::string val;
+        while (pos_ < src_.size() && (isalnum((unsigned char)src_[pos_]) || src_[pos_] == '_')) {
+            val += advance();
+        }
+        if (keywords().count(val)) {
+            return {TokenType::Keyword, val, startLine};
+        }
+        return {TokenType::Identifier, val, startLine};
+    }
+
+    // ---- 运算符 / 分隔符 ----
+    Token readOperatorOrDelimiter() {
+        int startLine = line_;
+        char c = advance();
+
+        // 分隔符（单字符）
+        if (c == '(' || c == ')' || c == '[' || c == ']' ||
+            c == '{' || c == '}' || c == ';' || c == ',') {
+            return {TokenType::Delimiter, std::string(1, c), startLine};
+        }
+
+        // 多字符运算符匹配（贪心）
+        std::string op(1, c);
+        switch (c) {
+            case '+':
+                if (match('+')) op += '+';
+                else if (match('=')) op += '=';
+                break;
+            case '-':
+                if (match('-')) op += '-';
+                else if (match('=')) op += '=';
+                else if (match('>')) op += '>';
+                break;
+            case '*':
+                if (match('=')) op += '=';
+                break;
+            case '/':
+                if (match('=')) op += '=';
+                break;
+            case '%':
+                if (match('=')) op += '=';
+                break;
+            case '=':
+                if (match('=')) op += '=';
+                break;
+            case '!':
+                if (match('=')) op += '=';
+                break;
+            case '<':
+                if (match('<')) {
+                    op += '<';
+                    if (match('=')) op += '=';
+                } else if (match('=')) {
+                    op += '=';
+                }
+                break;
+            case '>':
+                if (match('>')) {
+                    op += '>';
+                    if (match('=')) op += '=';
+                } else if (match('=')) {
+                    op += '=';
+                }
+                break;
+            case '&':
+                if (match('&')) op += '&';
+                else if (match('=')) op += '=';
+                break;
+            case '|':
+                if (match('|')) op += '|';
+                else if (match('=')) op += '=';
+                break;
+            case '^':
+                if (match('=')) op += '=';
+                break;
+            case '~':
+            case '?':
+            case ':':
+            case '.':
+                if (c == '.' && pos_ + 1 < src_.size() && src_[pos_] == '.' && src_[pos_ + 1] == '.') {
+                    advance(); advance();
+                    op = "...";
+                }
+                break;
+            default:
+                return {TokenType::Error, std::string("Unexpected character: ") + c, startLine};
+        }
+        return {TokenType::Operator, op, startLine};
+    }
+};
+
+// ======================== 输出与统计 ========================
+
+struct Statistics {
+    int keywords = 0;
+    int identifiers = 0;
+    int integers = 0;
+    int floats = 0;
+    int strings = 0;
+    int characters = 0;
+    int operators = 0;
+    int delimiters = 0;
+    int comments = 0;
+    int preprocessors = 0;
+    int errors = 0;
+};
+
+static void outputTokens(const std::vector<Token>& tokens, std::ostream& out) {
+    Statistics stats;
+    for (const auto& tok : tokens) {
+        if (tok.type == TokenType::EndOfFile) break;
+        out << "< " << tokenTypeName(tok.type)
+            << ", Line=" << tok.line
+            << ", Value=\"" << tok.value << "\" >" << std::endl;
+
+        switch (tok.type) {
+            case TokenType::Keyword:      stats.keywords++; break;
+            case TokenType::Identifier:   stats.identifiers++; break;
+            case TokenType::Integer:      stats.integers++; break;
+            case TokenType::Float:        stats.floats++; break;
+            case TokenType::String:       stats.strings++; break;
+            case TokenType::Character:    stats.characters++; break;
+            case TokenType::Operator:     stats.operators++; break;
+            case TokenType::Delimiter:    stats.delimiters++; break;
+            case TokenType::Comment:      stats.comments++; break;
+            case TokenType::Preprocessor: stats.preprocessors++; break;
+            case TokenType::Error:        stats.errors++; break;
+            default: break;
+        }
+    }
+
+    int totalLines = 1;
+    for (const auto& tok : tokens) {
+        if (tok.line > totalLines) totalLines = tok.line;
+    }
+
+    out << "\n========== Statistics ==========\n";
+    out << "Total Lines:       " << totalLines << "\n";
+    out << "Keywords:          " << stats.keywords << "\n";
+    out << "Identifiers:       " << stats.identifiers << "\n";
+    out << "Integers:          " << stats.integers << "\n";
+    out << "Floats:            " << stats.floats << "\n";
+    out << "Strings:           " << stats.strings << "\n";
+    out << "Characters:        " << stats.characters << "\n";
+    out << "Operators:         " << stats.operators << "\n";
+    out << "Delimiters:        " << stats.delimiters << "\n";
+    out << "Comments:          " << stats.comments << "\n";
+    out << "Preprocessors:     " << stats.preprocessors << "\n";
+    if (stats.errors > 0) {
+        out << "Errors:            " << stats.errors << "\n";
     }
 }
-void print_overview()
-{
-    line = count(code.begin(), code.end(), '\n') + 1;
-    fout << endl;
-    fout << "Total Lines: " << line << endl;
-    fout << "Delimiter Amount: " << delimiter_amount << endl;
-    fout << "Operator Amount: " << op_amount << endl;
-    fout << "Keywords Amount: " << keyword_amount << endl;
-    fout << "Identifier Amount: " << identifier.size() << endl;
-    fout << "String Amount: " << string_amount << endl;
-    fout << "Number Amount: " << number_amount << endl;
-    fout << "Character Amount: " << code.length();
-}
-int error_process()
-{
-    if (!(token == ' ' || token == ',' || token == ';' || token == ')' || token == ']'))
-    {
-        line = count(code.begin(), iter, '\n') + 1;
-        fout << "< Error: Invalid digit in Line " << line << " >" << endl;
-        while (!(token == ' ' || token == ',' || token == ';'))
-        {
-            token = *++iter;
-        }
-        return 0;
+
+// ======================== 主函数 ========================
+
+int main(int argc, char* argv[]) {
+    std::string inputFile = "program.c";
+    std::string outputFile = "tokens.txt";
+
+    if (argc >= 2) inputFile = argv[1];
+    if (argc >= 3) outputFile = argv[2];
+
+    // 读取源文件
+    std::ifstream fin(inputFile, std::ios::binary);
+    if (!fin.is_open()) {
+        std::cerr << "Error: Cannot open file \"" << inputFile << "\"" << std::endl;
+        return 1;
     }
-    return 1;
+    std::stringstream ss;
+    ss << fin.rdbuf();
+    fin.close();
+    std::string source = ss.str();
+
+    // 词法分析
+    Lexer lexer(source);
+    std::vector<Token> tokens = lexer.tokenize();
+
+    // 输出结果
+    std::ofstream fout(outputFile, std::ios::out | std::ios::trunc);
+    if (!fout.is_open()) {
+        std::cerr << "Error: Cannot open output file \"" << outputFile << "\"" << std::endl;
+        return 1;
+    }
+    outputTokens(tokens, fout);
+    fout.close();
+
+    // 同时输出到控制台
+    outputTokens(tokens, std::cout);
+
+    std::cout << "\nOutput written to: " << outputFile << std::endl;
+    return 0;
 }
